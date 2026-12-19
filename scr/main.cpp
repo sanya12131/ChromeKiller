@@ -2,7 +2,6 @@
 #include <cstdint>
 #include <cstring>
 
-// Структуры RenderWare из gta_sa.exe (1.0 US)
 struct RwRaster {
     RwRaster* parent;
     std::uint8_t* cpPixels;
@@ -35,7 +34,7 @@ struct RwObject {
     std::uint8_t subType;
     std::uint8_t flags;
     std::uint8_t privateFlags;
-    void* parent; // RwFrame* для RpAtomic
+    void* parent;
 };
 
 struct RpAtomic {
@@ -54,7 +53,7 @@ struct RpAtomic {
     void* pipeline;
 };
 
-// Функции и глобальные адреса GTA SA 1.0 US
+// Нативные функции GTA SA 1.0 US (Limit Adjuster сам перенаправляет их на новые пулы)
 static auto CTxdStore_FindTxdSlot = reinterpret_cast<int(__cdecl*)(const char*)>(0x731850);
 static auto CTxdStore_PushCurrentTxd = reinterpret_cast<void(__cdecl*)()>(0x7316A0);
 static auto CTxdStore_SetCurrentTxd = reinterpret_cast<void(__cdecl*)(int)>(0x7319C0);
@@ -65,8 +64,8 @@ static auto RwRasterLock = reinterpret_cast<std::uint8_t*(__cdecl*)(RwRaster*, s
 static auto RwRasterUnlock = reinterpret_cast<RwRaster*(__cdecl*)(RwRaster*)>(0x7FAEC0);
 static auto GetFrameNodeName = reinterpret_cast<const char*(__cdecl*)(void*)>(0x72FB30);
 
-// Глобальный указатель на текстуру спекуляра (vehiclespecdot64) в CCustomCarEnvMapPipeline
-static RwTexture** CCustomCarEnvMapPipeline_m_pSpecTex = reinterpret_cast<RwTexture**>(0xC02358);
+// Глобальный указатель m_pSpecTex в CCustomCarEnvMapPipeline (Limit Adjuster его не перемещает)
+static auto CCustomCarEnvMapPipeline_m_pSpecTex = reinterpret_cast<RwTexture**>(0xC02358);
 
 static RwTexture* g_pSavedSpecTex = nullptr;
 static bool g_bTxdProcessed = false;
@@ -76,7 +75,6 @@ static bool IsWheelFrame(void* frame) {
     const char* name = GetFrameNodeName(frame);
     if (!name || !name[0]) return false;
 
-    // Проверяем без учёта регистра наличие "wheel" (wheel_lf_dummy, wheel_rf_dummy, wheel и т.д.)
     for (const char* p = name; *p; ++p) {
         if ((p[0] == 'w' || p[0] == 'W') &&
             (p[1] == 'h' || p[1] == 'H') &&
@@ -89,7 +87,7 @@ static bool IsWheelFrame(void* frame) {
     return false;
 }
 
-static void BlackoutTextureInCurrentTxd(const char* texName) {
+static void BlackoutCurrentTxdTexture(const char* texName) {
     RwTexture* tex = RwTextureRead(texName, nullptr);
     if (!tex) return;
 
@@ -106,115 +104,129 @@ static void BlackoutTextureInCurrentTxd(const char* texName) {
     RwTextureDestroy(tex);
 }
 
-static void InitVehicleTextures() {
+// Безопасная обработка vehicle.txd вне рендера кадра (в CGame::Process)
+static void UpdateVehicleTxdSafe() {
+    if (!g_pSavedSpecTex && *CCustomCarEnvMapPipeline_m_pSpecTex != nullptr) {
+        g_pSavedSpecTex = *CCustomCarEnvMapPipeline_m_pSpecTex;
+        g_pSavedSpecTex->refCount++;
+    }
+
+    if (g_bTxdProcessed && g_pSavedSpecTex) return;
+
     int slot = CTxdStore_FindTxdSlot("vehicle");
     if (slot == -1) return;
 
     CTxdStore_PushCurrentTxd();
     CTxdStore_SetCurrentTxd(slot);
 
-    // Сохраняем vehiclespecdot64 из vehicle.txd (+1 refCount, чтобы не выгружалась)
     if (!g_pSavedSpecTex) {
-        g_pSavedSpecTex = RwTextureRead("vehiclespecdot64", nullptr);
+        RwTexture* spec = RwTextureRead("vehiclespecdot64", nullptr);
+        if (spec) {
+            g_pSavedSpecTex = spec; // RwTextureRead уже добавил +1 к refCount
+        }
     }
 
-    // Убираем текстуру отражений в vehicle.txd, заливая её растр чёрным
-    BlackoutTextureInCurrentTxd("xvehicleenv128");
-    BlackoutTextureInCurrentTxd("vehicleenvmap128");
+    if (!g_bTxdProcessed) {
+        BlackoutCurrentTxdTexture("xvehicleenv128");
+        BlackoutCurrentTxdTexture("vehicleenvmap128");
+        g_bTxdProcessed = true;
+    }
 
     CTxdStore_PopCurrentTxd();
-    g_bTxdProcessed = true;
 }
 
-// Хук на CCustomCarEnvMapPipeline::CustomPipeRenderCB (0x5D9900)
-// Срабатывает при отрисовке каждого RpAtomic транспорта (кузов, двери, колёса и т.д.)
+// Хук 1: CGame::Process (0x53BEE0) — безопасная работа с TXD до начала отрисовки кадра
+using CGame_Process_t = void(__cdecl*)();
+static CGame_Process_t Orig_CGame_Process = nullptr;
+static std::uint8_t g_origGameProcessBytes[6] = {};
+
+static void __cdecl Hook_CGame_Process() {
+    UpdateVehicleTxdSafe();
+    Orig_CGame_Process();
+}
+
+// Хук 2: CCustomCarEnvMapPipeline::CustomPipeRenderCB (0x5D9900) — только переключение m_pSpecTex
 using CustomPipeRenderCB_t = int(__cdecl*)(void* repEntry, void* object, std::uint8_t type, std::uint32_t flags);
 static CustomPipeRenderCB_t Orig_CustomPipeRenderCB = nullptr;
 static std::uint8_t g_origPipeBytes[6] = {};
 
 static int __cdecl Hook_CustomPipeRenderCB(void* repEntry, void* object, std::uint8_t type, std::uint32_t flags) {
-    if (!g_bTxdProcessed) {
-        InitVehicleTextures();
+    // На случай если движок только что сам записал m_pSpecTex
+    if (!g_pSavedSpecTex && *CCustomCarEnvMapPipeline_m_pSpecTex != nullptr) {
+        g_pSavedSpecTex = *CCustomCarEnvMapPipeline_m_pSpecTex;
+        g_pSavedSpecTex->refCount++;
     }
 
     bool isWheel = false;
-    // type == 1 соответствует rpATOMIC
     if (type == 1 && object) {
         auto* atomic = static_cast<RpAtomic*>(object);
         isWheel = IsWheelFrame(atomic->object.parent);
     }
 
     if (isWheel) {
-        // Исключение 2: на колёсах текстуры vehiclespecdot64 быть не должно
         *CCustomCarEnvMapPipeline_m_pSpecTex = nullptr;
-    } else {
-        // Принудительно удерживаем vehiclespecdot64 для остального транспорта
-        // (если у авто/материала спекуляр не заложен, пайплайн сам пропустит его отрисовку)
-        if (g_pSavedSpecTex && *CCustomCarEnvMapPipeline_m_pSpecTex != g_pSavedSpecTex) {
-            *CCustomCarEnvMapPipeline_m_pSpecTex = g_pSavedSpecTex;
-        }
+    } else if (g_pSavedSpecTex) {
+        *CCustomCarEnvMapPipeline_m_pSpecTex = g_pSavedSpecTex;
     }
 
     int result = Orig_CustomPipeRenderCB(repEntry, object, type, flags);
 
-    // После отрисовки колеса возвращаем указатель на место
-    if (isWheel && g_pSavedSpecTex) {
+    if (g_pSavedSpecTex) {
         *CCustomCarEnvMapPipeline_m_pSpecTex = g_pSavedSpecTex;
     }
 
     return result;
 }
 
+static void* InstallHook(std::uintptr_t targetAddr, void* hookFunc, std::uint8_t* savedBytes, std::size_t patchLen) {
+    auto* trampoline = static_cast<std::uint8_t*>(
+        VirtualAlloc(nullptr, patchLen + 5, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE)
+    );
+    if (!trampoline) return nullptr;
+
+    std::memcpy(savedBytes, reinterpret_cast<void*>(targetAddr), patchLen);
+    std::memcpy(trampoline, savedBytes, patchLen);
+
+    trampoline[patchLen] = 0xE9;
+    *reinterpret_cast<std::int32_t*>(trampoline + patchLen + 1) =
+        static_cast<std::int32_t>((targetAddr + patchLen) - reinterpret_cast<std::uintptr_t>(trampoline + patchLen + 5));
+
+    DWORD oldVP;
+    VirtualProtect(reinterpret_cast<void*>(targetAddr), patchLen, PAGE_EXECUTE_READWRITE, &oldVP);
+    *reinterpret_cast<std::uint8_t*>(targetAddr) = 0xE9;
+    *reinterpret_cast<std::int32_t*>(targetAddr + 1) =
+        static_cast<std::int32_t>(reinterpret_cast<std::uintptr_t>(hookFunc) - (targetAddr + 5));
+    for (std::size_t i = 5; i < patchLen; ++i) {
+        *reinterpret_cast<std::uint8_t*>(targetAddr + i) = 0x90;
+    }
+    VirtualProtect(reinterpret_cast<void*>(targetAddr), patchLen, oldVP, &oldVP);
+
+    return trampoline;
+}
+
+static void RemoveHook(std::uintptr_t targetAddr, void* trampoline, const std::uint8_t* savedBytes, std::size_t patchLen) {
+    if (!trampoline) return;
+    DWORD oldVP;
+    VirtualProtect(reinterpret_cast<void*>(targetAddr), patchLen, PAGE_EXECUTE_READWRITE, &oldVP);
+    std::memcpy(reinterpret_cast<void*>(targetAddr), savedBytes, patchLen);
+    VirtualProtect(reinterpret_cast<void*>(targetAddr), patchLen, oldVP, &oldVP);
+    VirtualFree(trampoline, 0, MEM_RELEASE);
+}
+
 struct loader {
     loader() {
-        // Адрес CCustomCarEnvMapPipeline::CustomPipeRenderCB в 1.0 US: 0x5D9900
-        // Пролог функции 0x5D9900:
-        // 55          push ebp
-        // 8B EC       mov ebp, esp
-        // 83 E4 F8    and esp, -8
-        // Итого 6 байт ровно по границе инструкций
-        constexpr std::uintptr_t targetAddr = 0x5D9900;
-        constexpr std::size_t patchLen = 6;
-        DWORD oldVP;
-
-        auto* trampoline = static_cast<std::uint8_t*>(
-            VirtualAlloc(nullptr, patchLen + 5, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE)
+        // Пролог 0x53BEE0 (CGame::Process): 55 8B EC 83 E4 F8 (6 байт)
+        Orig_CGame_Process = reinterpret_cast<CGame_Process_t>(
+            InstallHook(0x53BEE0, &Hook_CGame_Process, g_origGameProcessBytes, 6)
         );
-        if (!trampoline) return;
-
-        std::memcpy(g_origPipeBytes, reinterpret_cast<void*>(targetAddr), patchLen);
-        std::memcpy(trampoline, g_origPipeBytes, patchLen);
-
-        trampoline[patchLen] = 0xE9;
-        *reinterpret_cast<std::int32_t*>(trampoline + patchLen + 1) =
-            static_cast<std::int32_t>((targetAddr + patchLen) - reinterpret_cast<std::uintptr_t>(trampoline + patchLen + 5));
-
-        Orig_CustomPipeRenderCB = reinterpret_cast<CustomPipeRenderCB_t>(trampoline);
-
-        VirtualProtect(reinterpret_cast<void*>(targetAddr), patchLen, PAGE_EXECUTE_READWRITE, &oldVP);
-        *reinterpret_cast<std::uint8_t*>(targetAddr) = 0xE9;
-        *reinterpret_cast<std::int32_t*>(targetAddr + 1) =
-            static_cast<std::int32_t>(reinterpret_cast<std::uintptr_t>(&Hook_CustomPipeRenderCB) - (targetAddr + 5));
-        trampoline[patchLen] = 0xE9;
-        *reinterpret_cast<std::uint8_t*>(targetAddr + 5) = 0x90; // NOP для 6-го байта
-        VirtualProtect(reinterpret_cast<void*>(targetAddr), patchLen, oldVP, &oldVP);
+        // Пролог 0x5D9900 (CCustomCarEnvMapPipeline::CustomPipeRenderCB): 55 8B EC 83 E4 F8 (6 байт)
+        Orig_CustomPipeRenderCB = reinterpret_cast<CustomPipeRenderCB_t>(
+            InstallHook(0x5D9900, &Hook_CustomPipeRenderCB, g_origPipeBytes, 6)
+        );
     }
 
     ~loader() {
-        constexpr std::uintptr_t targetAddr = 0x5D9900;
-        constexpr std::size_t patchLen = 6;
-
-        if (Orig_CustomPipeRenderCB) {
-            DWORD oldVP;
-            VirtualProtect(reinterpret_cast<void*>(targetAddr), patchLen, PAGE_EXECUTE_READWRITE, &oldVP);
-            std::memcpy(reinterpret_cast<void*>(targetAddr), g_origPipeBytes, patchLen);
-            VirtualProtect(reinterpret_cast<void*>(targetAddr), patchLen, oldVP, &oldVP);
-            VirtualFree(reinterpret_cast<void*>(Orig_CustomPipeRenderCB), 0, MEM_RELEASE);
-        }
-
-        if (g_pSavedSpecTex) {
-            RwTextureDestroy(g_pSavedSpecTex);
-            g_pSavedSpecTex = nullptr;
-        }
+        RemoveHook(0x53BEE0, reinterpret_cast<void*>(Orig_CGame_Process), g_origGameProcessBytes, 6);
+        RemoveHook(0x5D9900, reinterpret_cast<void*>(Orig_CustomPipeRenderCB), g_origPipeBytes, 6);
     }
 } g_loader;
