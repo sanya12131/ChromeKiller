@@ -30,7 +30,9 @@ project "CleanChromeKeepSpec"
     }
 
     libdirs {
-        "$(PLUGIN_SDK_DIR)/output/lib"
+        "$(PLUGIN_SDK_DIR)/output/lib",
+        "$(PLUGIN_SDK_DIR)/build/plugin_sa/Release",
+        "$(PLUGIN_SDK_DIR)/build/plugin_sa/Debug"
     }
 
     defines {
