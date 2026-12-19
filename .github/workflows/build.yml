@@ -26,7 +26,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: plugin-sdk
-          key: plugin-sdk-sa-v1
+          key: plugin-sdk-sa-v2
 
       - name: Clone plugin-sdk
         if: steps.cache-sdk.outputs.cache-hit != 'true'
