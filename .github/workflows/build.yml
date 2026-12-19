@@ -1,0 +1,61 @@
+name: Build CleanChromeKeepSpec ASI
+
+on:
+  push:
+    branches: [ main, master ]
+  pull_request:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-2022
+
+    env:
+      PLUGIN_SDK_DIR: ${{ github.workspace }}\plugin-sdk
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup MSBuild
+        uses: microsoft/setup-msbuild@v2
+
+      - name: Cache plugin-sdk
+        id: cache-sdk
+        uses: actions/cache@v4
+        with:
+          path: plugin-sdk
+          key: plugin-sdk-sa-v1
+
+      - name: Clone plugin-sdk
+        if: steps.cache-sdk.outputs.cache-hit != 'true'
+        run: |
+          git clone --depth 1 https://github.com plugin-sdk
+
+      - name: Download premake5
+        run: |
+          Invoke-WebRequest -Uri "https://github.com" -OutFile "premake5.zip"
+          Expand-Archive -Path "premake5.zip" -DestinationPath "." -Force
+
+      - name: Build plugin-sdk (plugin_sa)
+        if: steps.cache-sdk.outputs.cache-hit != 'true'
+        run: |
+          cd plugin-sdk
+          ..\premake5.exe vs2022
+          msbuild plugin-sdk.sln /p:Configuration=Release /p:Platform=Win32 /t:plugin_sa /m
+
+      - name: Generate plugin project
+        run: |
+          .\premake5.exe vs2022
+
+      - name: Build CleanChromeKeepSpec.asi
+        run: |
+          msbuild build\CleanChromeKeepSpec.sln /p:Configuration=Release /p:Platform=Win32 /m
+
+      - name: Upload ASI Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: CleanChromeKeepSpec-ASI
+          path: bin/Release/CleanChromeKeepSpec.asi
+          if-no-files-found: error
