@@ -32,4 +32,4 @@ project "ChromeKillerFix"
     filter "configurations:Release"
         defines { "NDEBUG" }
         optimize "Speed"
-        flags { "LinkTimeOptimization" }
+        linktimeoptimization "On"
