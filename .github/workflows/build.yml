@@ -34,5 +34,5 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: ChromeKillerFix-ASI
-          path: bin/Release/ChromeKillerFix.asi
+          path: "**/ChromeKillerFix.asi"
           if-no-files-found: error
