@@ -1,4 +1,4 @@
-name: Build CleanChromeKeepSpec ASI
+name: Build ChromeKillerFix ASI
 
 on:
   push:
@@ -11,9 +11,6 @@ jobs:
   build:
     runs-on: windows-2022
 
-    env:
-      PLUGIN_SDK_DIR: ${{ github.workspace }}\plugin-sdk
-
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -21,43 +18,21 @@ jobs:
       - name: Setup MSBuild
         uses: microsoft/setup-msbuild@v2
 
-      - name: Cache plugin-sdk
-        id: cache-sdk
-        uses: actions/cache@v4
-        with:
-          path: plugin-sdk
-          key: plugin-sdk-sa-cmake-v1
-
-      - name: Checkout plugin-sdk
-        if: steps.cache-sdk.outputs.cache-hit != 'true'
-        uses: actions/checkout@v4
-        with:
-          repository: DK22Pac/plugin-sdk
-          path: plugin-sdk
-          fetch-depth: 1
-
-      - name: Build plugin-sdk (plugin_sa) via CMake
-        if: steps.cache-sdk.outputs.cache-hit != 'true'
-        run: |
-          cd plugin-sdk
-          cmake -B build -G "Visual Studio 17 2022" -A Win32 -DPLUGIN_SDK_BUILD_SA=ON -DPLUGIN_SDK_BUILD_VC=OFF -DPLUGIN_SDK_BUILD_III=OFF -DPLUGIN_SDK_BUILD_EXAMPLES=OFF
-          cmake --build build --config Release --target plugin_sa -j
-
       - name: Install premake5
         run: |
           choco install premake5 -y
 
-      - name: Generate plugin project
+      - name: Generate project
         run: |
           premake5 vs2022
 
-      - name: Build CleanChromeKeepSpec.asi
+      - name: Build ChromeKillerFix.asi
         run: |
-          msbuild build\CleanChromeKeepSpec.sln /p:Configuration=Release /p:Platform=Win32 /m
+          msbuild build\ChromeKillerFix.sln /p:Configuration=Release /p:Platform=Win32 /m
 
       - name: Upload ASI Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: CleanChromeKeepSpec-ASI
-          path: bin/Release/CleanChromeKeepSpec.asi
+          name: ChromeKillerFix-ASI
+          path: bin/Release/ChromeKillerFix.asi
           if-no-files-found: error
