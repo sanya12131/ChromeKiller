@@ -26,7 +26,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: plugin-sdk
-          key: plugin-sdk-sa-v3
+          key: plugin-sdk-sa-v4
 
       - name: Checkout plugin-sdk
         if: steps.cache-sdk.outputs.cache-hit != 'true'
@@ -38,7 +38,7 @@ jobs:
 
       - name: Install premake5
         run: |
-          choco install premake --version=5.0.0-beta2 -y
+          choco install premake --pre -y
 
       - name: Build plugin-sdk (plugin_sa)
         if: steps.cache-sdk.outputs.cache-hit != 'true'
