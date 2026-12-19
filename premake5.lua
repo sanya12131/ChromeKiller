@@ -9,18 +9,15 @@ project "ChromeKillerFix"
     cppdialect "C++20"
     targetname "ChromeKillerFix"
     targetextension ".asi"
-    targetdir "%{wks.location}/../bin/%{cfg.buildcfg}"
-    objdir "%{wks.location}/obj/%{cfg.buildcfg}"
+    targetdir "bin/%{cfg.buildcfg}"
+    objdir "build/obj/%{cfg.buildcfg}"
     characterset "MBCS"
     staticruntime "On"
 
     files {
-        "*.h",
-        "*.hpp",
         "*.cpp",
-        "src/**.h",
-        "src/**.hpp",
-        "src/**.cpp"
+        "src/**.cpp",
+        "scr/**.cpp"
     }
 
     defines {
