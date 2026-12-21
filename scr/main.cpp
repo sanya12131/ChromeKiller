@@ -10,7 +10,7 @@ struct address_t {
 	template<typename T> operator T *() const { return reinterpret_cast<T *>( value ); }
 };
 
-// Оригинальный ChromeKiller (отключение env1 на дистанции)
+// Оригинальный ChromeKiller (отключение env-отражений на дистанции)
 static constexpr address_t env_addresses[] = {
 	0x00733275, 0x00733FB6, // Main vehicles
 	0x00733365, 0x00734276, // Trains
@@ -18,67 +18,48 @@ static constexpr address_t env_addresses[] = {
 	0x00733453, 0x007343A6  // Big vehicles
 };
 
-static constexpr std::uint8_t patch_code = 0xEB;
-static constexpr std::uint8_t orig_code  = 0x7A;
+static constexpr std::uint8_t env_patch_code = 0xEB;
+static constexpr std::uint8_t env_orig_code  = 0x7A;
 
-// Перехват вызова CustomPipeMaterialSetup (0x005DA560) в CCustomCarEnvMapPipeline::CustomPipeInstanceCB (0x005DA610)
-// В оригинале по адресу 0x005DA63F стоит: call 0x005DA560 (E8 1C FF FF FF)
-static constexpr address_t setup_call_addr = 0x005DA63F;
-static std::uint8_t orig_call_bytes[5]{};
+// CCustomCarEnvMapPipeline::GetFxSpecTexture (0x005D8BD0)
+// Принудительно возвращаем nullptr (xor eax, eax; ret), чтобы блик vehiclespecdot64
+// отключался на абсолютно всех авто (стандартных, кастомных, деталях) при любом качестве эффектов
+static constexpr address_t get_spec_tex_addr = 0x005D8BD0;
+static constexpr std::uint8_t spec_patch[] = {
+	0x31, 0xC0, // xor eax, eax
+	0xC3        // ret
+};
+static std::uint8_t spec_orig[sizeof( spec_patch )]{};
 
-// Трамплин: вызывает оригинальный CustomPipeMaterialSetup, затем снимает бит 0x4 (vehiclespecdot64) с material + 0x10
-alignas( 16 ) static std::uint8_t setup_trampoline[32]{};
+// Дополнительно обнуляем глобальный указатель на текстуру vehiclespecdot64 в памяти (0x00C02D74),
+// если она уже была загружена из vehicle.txd до инициализации плагина
+static constexpr address_t global_spec_tex_ptr = 0x00C02D74;
 
 struct loader {
 	loader() {
+		// 1. Оригинальный ChromeKiller
 		for ( auto address : env_addresses ) {
-			write( address, patch_code );
+			write( address, patch_code_env() );
 		}
-		install_spec_flag_patch();
+
+		// 2. Отключение GetFxSpecTexture (возвращает nullptr для любого материала)
+		read_bytes( get_spec_tex_addr, spec_orig, sizeof( spec_orig ) );
+		write_bytes( get_spec_tex_addr, spec_patch, sizeof( spec_patch ) );
+
+		// 3. Обнуление уже загруженного указателя на vehiclespecdot64 (если плагин подгружен с задержкой)
+		if ( *static_cast<std::uintptr_t *>( global_spec_tex_ptr ) != 0 ) {
+			write<std::uintptr_t>( global_spec_tex_ptr, 0 );
+		}
 	}
 
 	~loader() {
 		for ( auto address : env_addresses ) {
-			write( address, orig_code );
+			write( address, env_orig_code );
 		}
-		write_bytes( setup_call_addr, orig_call_bytes, sizeof( orig_call_bytes ) );
+		write_bytes( get_spec_tex_addr, spec_orig, sizeof( spec_orig ) );
 	}
 
-	static void install_spec_flag_patch() {
-		read_bytes( setup_call_addr, orig_call_bytes, sizeof( orig_call_bytes ) );
-
-		// Машинный код трамплина (cdecl: [esp+4] = RpMaterial*):
-		// 8B 44 24 04          mov eax, [esp+4]
-		// 50                   push eax
-		// B8 60 A5 5D 00       mov eax, 0x005DA560
-		// FF D0                call eax
-		// 83 C4 04             add esp, 4
-		// 8B 4C 24 04          mov ecx, [esp+4]
-		// 83 61 10 FB          and dword ptr [ecx+0x10], ~0x4  (сбрасываем флаг vehiclespecdot64)
-		// C3                   ret
-		static constexpr std::uint8_t tramp_code[] = {
-			0x8B, 0x44, 0x24, 0x04,
-			0x50,
-			0xB8, 0x60, 0xA5, 0x5D, 0x00,
-			0xFF, 0xD0,
-			0x83, 0xC4, 0x04,
-			0x8B, 0x4C, 0x24, 0x04,
-			0x83, 0x61, 0x10, 0xFB,
-			0xC3
-		};
-
-		std::memcpy( setup_trampoline, tramp_code, sizeof( tramp_code ) );
-		set_protect( reinterpret_cast<std::uintptr_t>( setup_trampoline ), sizeof( setup_trampoline ), PAGE_EXECUTE_READWRITE );
-
-		std::uint8_t new_call[5]{};
-		new_call[0] = 0xE8; // call rel32
-		std::int32_t rel = static_cast<std::int32_t>(
-			reinterpret_cast<std::uintptr_t>( setup_trampoline ) - ( setup_call_addr.value + 5 )
-		);
-		std::memcpy( new_call + 1, &rel, sizeof( rel ) );
-
-		write_bytes( setup_call_addr, new_call, sizeof( new_call ) );
-	}
+	static constexpr std::uint8_t patch_code_env() { return env_patch_code; }
 
 	template<typename T> static void write( address_t address, T value ) {
 		auto orig_vp = set_protect( address, sizeof( T ), PAGE_EXECUTE_READWRITE );
