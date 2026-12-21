@@ -21,11 +21,16 @@ static constexpr address_t env_addresses[] = {
 static constexpr std::uint8_t patch_code = 0xEB;
 static constexpr std::uint8_t orig_code  = 0x7A;
 
-// Адреса RenderWare и GTA SA v1.0 US
+// 2. Патч в CCustomCarEnvMapPipeline::CustomPipeRenderCB (0x005D9900):
+// Ветка проверки качества эффектов для рендера спекулярного блика (0x005D9B56: 7C -> EB)
+// Отключает как vehiclespecdot64, так и D3D-блик на отдельных деталях кузова на любом FX Quality
+static constexpr address_t spec_branch_addr = 0x005D9B56;
+static std::uint8_t orig_spec_branch = 0;
+
+// 3. Адреса для мгновенного обнуления raster у vehicleenvmap128, xvehicleenv128 и vehiclespecdot64
 static constexpr address_t addr_RwTexDictFindNamedTexture = 0x007F39F0;
-static constexpr address_t addr_ms_pVehicleTxd            = 0x00B4E688; // RwTexDictionary**
-static constexpr address_t addr_gpWhiteTexture            = 0x00B4E3EC; // RwTexture** (vehicleenvmap128)
-static constexpr address_t addr_CTimer_Update             = 0x00561B10; // Вызывается каждый кадр
+static constexpr address_t addr_ms_pVehicleTxd            = 0x00B4E688;
+static constexpr address_t addr_gpWhiteTexture            = 0x00B4E3EC;
 
 using RwTexDictionaryFindNamedTexture_t = void *( __cdecl * )( void *dict, const char *name );
 
@@ -34,22 +39,18 @@ static volatile bool g_running = true;
 
 static void zero_texture_raster( void *tex ) {
 	if ( !tex ) return;
-	// В RwTexture по смещению 0x00 находится указатель RwRaster* raster.
-	// Зануляем его: текстура остаётся в словаре (нет крашей при выгрузке), но рендер её игнорирует.
 	auto *raster_ptr = reinterpret_cast<std::uintptr_t *>( tex );
 	if ( *raster_ptr != 0 ) {
 		*raster_ptr = 0;
 	}
 }
 
-static void purge_vehicle_textures() {
-	// 1. Зануляем глобальную vehicleenvmap128, если загружена
+static bool purge_vehicle_textures() {
 	void *white_tex = *static_cast<void **>( addr_gpWhiteTexture );
 	if ( white_tex ) {
 		zero_texture_raster( white_tex );
 	}
 
-	// 2. Ищем в vehicle.txd все три текстуры и зануляем их raster
 	void *veh_txd = *static_cast<void **>( addr_ms_pVehicleTxd );
 	if ( veh_txd ) {
 		auto find_tex = reinterpret_cast<RwTexDictionaryFindNamedTexture_t>( static_cast<void *>( addr_RwTexDictFindNamedTexture ) );
@@ -60,23 +61,37 @@ static void purge_vehicle_textures() {
 				zero_texture_raster( tex );
 			}
 		}
+		return true;
 	}
+	return false;
 }
 
 static DWORD WINAPI watcher_thread( LPVOID ) {
-	// Ждём, пока игра загрузит vehicle.txd (ASI грузится раньше инициализации моделей)
+	// Опрашиваем каждые 10 мс до первой успешной очистки vehicle.txd, чтобы успеть до спавна первых авто
 	while ( g_running ) {
-		purge_vehicle_textures();
-		Sleep( 500 );
+		if ( purge_vehicle_textures() ) {
+			Sleep( 500 ); // После первой очистки достаточно редкой проверки
+		} else {
+			Sleep( 10 );
+		}
 	}
 	return 0;
 }
 
 struct loader {
 	loader() {
+		// 1. Оригинальный ChromeKiller
 		for ( auto address : env_addresses ) {
 			write( address, patch_code );
 		}
+
+		// 2. Отключение ветки рендера спекулярного блика (только если по адресу стоит условный переход 0x7C / 0x74 / 0x75 / 0x7E)
+		orig_spec_branch = *static_cast<std::uint8_t *>( spec_branch_addr );
+		if ( orig_spec_branch == 0x7C || orig_spec_branch == 0x74 || orig_spec_branch == 0x75 || orig_spec_branch == 0x7E ) {
+			write( spec_branch_addr, patch_code );
+		}
+
+		// 3. Мгновенное обнуление raster у текстур в vehicle.txd (индивидуальные .txd машин не трогаем)
 		g_running = true;
 		g_worker_thread = CreateThread( nullptr, 0, watcher_thread, nullptr, 0, nullptr );
 	}
@@ -89,6 +104,9 @@ struct loader {
 		}
 		for ( auto address : env_addresses ) {
 			write( address, orig_code );
+		}
+		if ( orig_spec_branch != 0 ) {
+			write( spec_branch_addr, orig_spec_branch );
 		}
 	}
 
