@@ -152,13 +152,9 @@ static RwTexture* ResolveValidSpecTexture() {
     return nullptr;
 }
 
-// Расширяем внутренние пулы CCustomCarEnvMapPipeline (в 8 раз от стока),
-// которые стандартный Open Limit Adjuster в лаунчере не затрагивает
 static void PatchCarEnvMapPools() {
-    // 0x5DA08C: push 4096 (0x1000) -> EnvMapPipeMatDataPool
-    // 0x5DA0CD: push 1024 (0x400)  -> EnvMapPipeAtmDataPool
-    const std::uintptr_t matPoolSizeAddr = 0x5DA08D;
-    const std::uintptr_t atmPoolSizeAddr = 0x5DA0CE;
+    const std::uintptr_t matPoolSizeAddr = 0x5DA08D; // 4096 -> 32768 (EnvMapPipeMatDataPool)
+    const std::uintptr_t atmPoolSizeAddr = 0x5DA0CE; // 1024 -> 8192  (EnvMapPipeAtmDataPool)
 
     DWORD oldVP;
     if (*reinterpret_cast<std::uint32_t*>(matPoolSizeAddr) == 4096) {
@@ -179,7 +175,6 @@ static CGame_Process_t Orig_CGame_Process = nullptr;
 static std::uint8_t g_origGameProcessBytes[6] = {};
 
 static void __cdecl Hook_CGame_Process() {
-    // Держим буфер стриминга не ниже 1024 МБ в обход перезаписываемого .ini лаунчера
     constexpr std::uint32_t kMinStreamingMem = 1024u * 1024u * 1024u;
     if (*CStreaming_ms_memoryAvailable < kMinStreamingMem) {
         *CStreaming_ms_memoryAvailable = kMinStreamingMem;
@@ -266,11 +261,11 @@ struct loader {
         RemoveHook(0x5D9900, reinterpret_cast<void*>(Orig_CustomPipeRenderCB), g_origPipeBytes, 6);
 
         if (g_pFallbackSpecTex) {
-if (*CCustomCarEnvMapPipeline_m_pSpecTex == g_pFallbackSpecTex) {
-*CCustomCarEnvMapPipeline_m_pSpecTex = nullptr;
-}
-RwTextureDestroy(g_pFallbackSpecTex);
-g_pFallbackSpecTex = nullptr;
-}
-}
+            if (*CCustomCarEnvMapPipeline_m_pSpecTex == g_pFallbackSpecTex) {
+                *CCustomCarEnvMapPipeline_m_pSpecTex = nullptr;
+            }
+            RwTextureDestroy(g_pFallbackSpecTex);
+            g_pFallbackSpecTex = nullptr;
+        }
+    }
 } g_loader;
