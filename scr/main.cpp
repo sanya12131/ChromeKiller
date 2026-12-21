@@ -21,73 +21,74 @@ static constexpr address_t env_addresses[] = {
 static constexpr std::uint8_t patch_code = 0xEB;
 static constexpr std::uint8_t orig_code  = 0x7A;
 
-// 2. Прямые 5-байтовые вызовы RwTextureRead для vehicleenvmap128, xvehicleenv128 и vehiclespecdot64
-// Заменяем call 0x007F3AC0 (E8 xx xx xx xx) на возврат nullptr (31 C0 90 90 90 -> xor eax, eax; nop; nop; nop)
-static constexpr address_t tex_read_calls[] = {
-	0x004C879B, // CVehicleModelInfo::LoadEnvironmentMaps -> "vehicleenvmap128"
-	0x005DA59B, // CCustomCarEnvMapPipeline -> "xvehicleenv128" / env tex
-	0x005DA5C3  // CCustomCarEnvMapPipeline -> "vehiclespecdot64"
-};
-
-static constexpr std::uint8_t null_tex_patch[5] = { 0x31, 0xC0, 0x90, 0x90, 0x90 }; // xor eax, eax; nop x3
-static std::uint8_t orig_tex_calls[3][5]{};
-
-// Адреса для очистки уже загруженного vehicle.txd (если плагин загружен с задержкой)
+// Адреса RenderWare и GTA SA v1.0 US
 static constexpr address_t addr_RwTexDictFindNamedTexture = 0x007F39F0;
-static constexpr address_t addr_RwTexDictRemoveTexture    = 0x007F39C0;
-static constexpr address_t addr_ms_pVehicleTxd            = 0x00B4E688;
-static constexpr address_t addr_gpWhiteTexture            = 0x00B4E3EC;
+static constexpr address_t addr_ms_pVehicleTxd            = 0x00B4E688; // RwTexDictionary**
+static constexpr address_t addr_gpWhiteTexture            = 0x00B4E3EC; // RwTexture** (vehicleenvmap128)
+static constexpr address_t addr_CTimer_Update             = 0x00561B10; // Вызывается каждый кадр
 
 using RwTexDictionaryFindNamedTexture_t = void *( __cdecl * )( void *dict, const char *name );
-using RwTexDictionaryRemoveTexture_t    = void *( __cdecl * )( void *texture );
+
+static HANDLE g_worker_thread = nullptr;
+static volatile bool g_running = true;
+
+static void zero_texture_raster( void *tex ) {
+	if ( !tex ) return;
+	// В RwTexture по смещению 0x00 находится указатель RwRaster* raster.
+	// Зануляем его: текстура остаётся в словаре (нет крашей при выгрузке), но рендер её игнорирует.
+	auto *raster_ptr = reinterpret_cast<std::uintptr_t *>( tex );
+	if ( *raster_ptr != 0 ) {
+		*raster_ptr = 0;
+	}
+}
+
+static void purge_vehicle_textures() {
+	// 1. Зануляем глобальную vehicleenvmap128, если загружена
+	void *white_tex = *static_cast<void **>( addr_gpWhiteTexture );
+	if ( white_tex ) {
+		zero_texture_raster( white_tex );
+	}
+
+	// 2. Ищем в vehicle.txd все три текстуры и зануляем их raster
+	void *veh_txd = *static_cast<void **>( addr_ms_pVehicleTxd );
+	if ( veh_txd ) {
+		auto find_tex = reinterpret_cast<RwTexDictionaryFindNamedTexture_t>( static_cast<void *>( addr_RwTexDictFindNamedTexture ) );
+		const char *names[] = { "vehicleenvmap128", "xvehicleenv128", "vehiclespecdot64" };
+
+		for ( const char *name : names ) {
+			if ( void *tex = find_tex( veh_txd, name ) ) {
+				zero_texture_raster( tex );
+			}
+		}
+	}
+}
+
+static DWORD WINAPI watcher_thread( LPVOID ) {
+	// Ждём, пока игра загрузит vehicle.txd (ASI грузится раньше инициализации моделей)
+	while ( g_running ) {
+		purge_vehicle_textures();
+		Sleep( 500 );
+	}
+	return 0;
+}
 
 struct loader {
 	loader() {
-		// Патч дистанции рендера отражений (оригинальный ChromeKiller)
 		for ( auto address : env_addresses ) {
 			write( address, patch_code );
 		}
-
-		// Отключаем чтение vehicleenvmap128, xvehicleenv128 и vehiclespecdot64 (безопасный 5-байтовый патч без трамплинов)
-		for ( std::size_t i = 0; i < 3; ++i ) {
-			read_bytes( tex_read_calls[i], orig_tex_calls[i], 5 );
-			// Проверяем, что по адресу действительно стоит инструкция CALL (0xE8)
-			if ( orig_tex_calls[i][0] == 0xE8 ) {
-				write_bytes( tex_read_calls[i], null_tex_patch, 5 );
-			}
-		}
-
-		// Зануляем уже загруженные текстуры в vehicle.txd, если игра уже инициализировала их
-		purge_loaded_textures();
+		g_running = true;
+		g_worker_thread = CreateThread( nullptr, 0, watcher_thread, nullptr, 0, nullptr );
 	}
 
 	~loader() {
+		g_running = false;
+		if ( g_worker_thread ) {
+			WaitForSingleObject( g_worker_thread, 1000 );
+			CloseHandle( g_worker_thread );
+		}
 		for ( auto address : env_addresses ) {
 			write( address, orig_code );
-		}
-		for ( std::size_t i = 0; i < 3; ++i ) {
-			if ( orig_tex_calls[i][0] == 0xE8 ) {
-				write_bytes( tex_read_calls[i], orig_tex_calls[i], 5 );
-			}
-		}
-	}
-
-	static void purge_loaded_textures() {
-		if ( *static_cast<std::uintptr_t *>( addr_gpWhiteTexture ) != 0 ) {
-			write<std::uintptr_t>( addr_gpWhiteTexture, 0 );
-		}
-
-		void *veh_txd = *static_cast<void **>( addr_ms_pVehicleTxd );
-		if ( veh_txd ) {
-			auto find_tex   = reinterpret_cast<RwTexDictionaryFindNamedTexture_t>( static_cast<void *>( addr_RwTexDictFindNamedTexture ) );
-			auto remove_tex = reinterpret_cast<RwTexDictionaryRemoveTexture_t>( static_cast<void *>( addr_RwTexDictRemoveTexture ) );
-			const char *names[] = { "vehicleenvmap128", "xvehicleenv128", "vehiclespecdot64" };
-
-			for ( const char *tex_name : names ) {
-				if ( void *tex = find_tex( veh_txd, tex_name ) ) {
-					remove_tex( tex );
-				}
-			}
 		}
 	}
 
@@ -95,16 +96,6 @@ struct loader {
 		auto orig_vp = set_protect( address, sizeof( T ), PAGE_EXECUTE_READWRITE );
 		*static_cast<T *>( address ) = value;
 		set_protect( address, sizeof( T ), orig_vp );
-	}
-
-	static void write_bytes( address_t address, const void *data, std::size_t size ) {
-		auto orig_vp = set_protect( address, static_cast<DWORD>( size ), PAGE_EXECUTE_READWRITE );
-		std::memcpy( static_cast<void *>( address ), data, size );
-		set_protect( address, static_cast<DWORD>( size ), orig_vp );
-	}
-
-	static void read_bytes( address_t address, void *out, std::size_t size ) {
-		std::memcpy( out, static_cast<const void *>( address ), size );
 	}
 
 	static DWORD set_protect( address_t address, DWORD size, DWORD new_protect ) {
