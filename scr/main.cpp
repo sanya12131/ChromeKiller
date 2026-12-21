@@ -68,9 +68,8 @@ static auto RwRasterUnlock = reinterpret_cast<RwRaster*(__cdecl*)(RwRaster*)>(0x
 static auto GetFrameNodeName = reinterpret_cast<const char*(__cdecl*)(void*)>(0x72FB30);
 
 static auto CCustomCarEnvMapPipeline_m_pSpecTex = reinterpret_cast<RwTexture**>(0xC02358);
-
-static RwTexture* g_pSavedSpecTex = nullptr;
-static bool g_bEnvBlackedOut = false;
+static auto CStreaming_ms_memoryAvailable = reinterpret_cast<std::uint32_t*>(0x8A5A80);
+static RwTexture* g_pFallbackSpecTex = nullptr;
 
 static bool IsActualWheelFrame(void* frame) {
     if (!frame) return false;
@@ -100,7 +99,7 @@ static RwTexture* CreateFallbackSpecTexture() {
                 float intensity = (dist < 1.0f) ? std::pow(1.0f - dist, 2.5f) : 0.0f;
                 std::uint8_t val = static_cast<std::uint8_t>(intensity * 255.0f);
 
-                int idx = (y * 64 + x) * 4;
+                int idx = y * raster->stride + x * 4;
                 pixels[idx + 0] = val;
                 pixels[idx + 1] = val;
                 pixels[idx + 2] = val;
@@ -115,31 +114,14 @@ static RwTexture* CreateFallbackSpecTexture() {
         std::strncpy(tex->name, "vehiclespecdot64", 31);
         tex->name[31] = '\0';
         tex->filterAddressing = 0x1102;
-        tex->refCount++;
     }
     return tex;
 }
-static void BlackoutCurrentTxdTexture(const char* texName) {
-    RwTexture* tex = RwTextureRead(texName, nullptr);
-    if (!tex) return;
 
-    if (tex->raster && tex->raster->width > 0 && tex->raster->height > 0) {
-        std::uint8_t* pixels = RwRasterLock(tex->raster, 0, 1);
-        if (pixels) {
-            int bytesPerPixel = tex->raster->depth / 8;
-            if (bytesPerPixel > 0) {
-                std::memset(pixels, 0, tex->raster->width * tex->raster->height * bytesPerPixel);
-            }
-            RwRasterUnlock(tex->raster);
-        }
-    }
-    RwTextureDestroy(tex);
-}
-
-static void EnsureTexturesReady() {
-    if (!g_pSavedSpecTex && *CCustomCarEnvMapPipeline_m_pSpecTex != nullptr) {
-        g_pSavedSpecTex = *CCustomCarEnvMapPipeline_m_pSpecTex;
-        g_pSavedSpecTex->refCount++;
+static RwTexture* ResolveValidSpecTexture() {
+    RwTexture* current = *CCustomCarEnvMapPipeline_m_pSpecTex;
+    if (current && current->raster) {
+        return current;
     }
 
     int slot = CTxdStore_FindTxdSlot("vehicle");
@@ -147,28 +129,48 @@ static void EnsureTexturesReady() {
         CTxdStore_PushCurrentTxd();
         CTxdStore_SetCurrentTxd(slot);
 
-        if (!g_pSavedSpecTex) {
-            RwTexture* spec = RwTextureRead("vehiclespecdot64", nullptr);
-            if (spec) {
-                g_pSavedSpecTex = spec;
-            }
-        }
-
-        if (!g_bEnvBlackedOut) {
-            BlackoutCurrentTxdTexture("xvehicleenv128");
-            BlackoutCurrentTxdTexture("vehicleenvmap128");
-            g_bEnvBlackedOut = true;
-        }
-
+        RwTexture* spec = RwTextureRead("vehiclespecdot64", nullptr);
         CTxdStore_PopCurrentTxd();
+
+        if (spec && spec->raster) {
+            *CCustomCarEnvMapPipeline_m_pSpecTex = spec;
+            return spec;
+        }
+        if (spec) {
+            RwTextureDestroy(spec);
+        }
     }
 
-    if (!g_pSavedSpecTex && g_bEnvBlackedOut) {
-        g_pSavedSpecTex = CreateFallbackSpecTexture();
+    if (!g_pFallbackSpecTex) {
+        g_pFallbackSpecTex = CreateFallbackSpecTexture();
+    }
+    if (g_pFallbackSpecTex && g_pFallbackSpecTex->raster) {
+        *CCustomCarEnvMapPipeline_m_pSpecTex = g_pFallbackSpecTex;
+        return g_pFallbackSpecTex;
     }
 
-    if (g_pSavedSpecTex && *CCustomCarEnvMapPipeline_m_pSpecTex != g_pSavedSpecTex) {
-        *CCustomCarEnvMapPipeline_m_pSpecTex = g_pSavedSpecTex;
+    return nullptr;
+}
+
+// Расширяем внутренние пулы CCustomCarEnvMapPipeline (в 8 раз от стока),
+// которые стандартный Open Limit Adjuster в лаунчере не затрагивает
+static void PatchCarEnvMapPools() {
+    // 0x5DA08C: push 4096 (0x1000) -> EnvMapPipeMatDataPool
+    // 0x5DA0CD: push 1024 (0x400)  -> EnvMapPipeAtmDataPool
+    const std::uintptr_t matPoolSizeAddr = 0x5DA08D;
+    const std::uintptr_t atmPoolSizeAddr = 0x5DA0CE;
+
+    DWORD oldVP;
+    if (*reinterpret_cast<std::uint32_t*>(matPoolSizeAddr) == 4096) {
+        VirtualProtect(reinterpret_cast<void*>(matPoolSizeAddr), 4, PAGE_EXECUTE_READWRITE, &oldVP);
+        *reinterpret_cast<std::uint32_t*>(matPoolSizeAddr) = 32768;
+        VirtualProtect(reinterpret_cast<void*>(matPoolSizeAddr), 4, oldVP, &oldVP);
+    }
+
+    if (*reinterpret_cast<std::uint32_t*>(atmPoolSizeAddr) == 1024) {
+        VirtualProtect(reinterpret_cast<void*>(atmPoolSizeAddr), 4, PAGE_EXECUTE_READWRITE, &oldVP);
+        *reinterpret_cast<std::uint32_t*>(atmPoolSizeAddr) = 8192;
+        VirtualProtect(reinterpret_cast<void*>(atmPoolSizeAddr), 4, oldVP, &oldVP);
     }
 }
 
@@ -177,7 +179,13 @@ static CGame_Process_t Orig_CGame_Process = nullptr;
 static std::uint8_t g_origGameProcessBytes[6] = {};
 
 static void __cdecl Hook_CGame_Process() {
-    EnsureTexturesReady();
+    // Держим буфер стриминга не ниже 1024 МБ в обход перезаписываемого .ini лаунчера
+    constexpr std::uint32_t kMinStreamingMem = 1024u * 1024u * 1024u;
+    if (*CStreaming_ms_memoryAvailable < kMinStreamingMem) {
+        *CStreaming_ms_memoryAvailable = kMinStreamingMem;
+    }
+
+    ResolveValidSpecTexture();
     Orig_CGame_Process();
 }
 
@@ -186,11 +194,6 @@ static CustomPipeRenderCB_t Orig_CustomPipeRenderCB = nullptr;
 static std::uint8_t g_origPipeBytes[6] = {};
 
 static int __cdecl Hook_CustomPipeRenderCB(void* repEntry, void* object, std::uint8_t type, std::uint32_t flags) {
-    if (!g_pSavedSpecTex && *CCustomCarEnvMapPipeline_m_pSpecTex != nullptr) {
-        g_pSavedSpecTex = *CCustomCarEnvMapPipeline_m_pSpecTex;
-        g_pSavedSpecTex->refCount++;
-    }
-
     bool isWheel = false;
     if (type == 1 && object) {
         auto* atomic = static_cast<RpAtomic*>(object);
@@ -201,14 +204,13 @@ static int __cdecl Hook_CustomPipeRenderCB(void* repEntry, void* object, std::ui
 
     if (isWheel) {
         *CCustomCarEnvMapPipeline_m_pSpecTex = nullptr;
-    } else if (g_pSavedSpecTex) {
-        *CCustomCarEnvMapPipeline_m_pSpecTex = g_pSavedSpecTex;
+    } else if (!prevTex || !prevTex->raster) {
+        *CCustomCarEnvMapPipeline_m_pSpecTex = ResolveValidSpecTexture();
     }
 
     int result = Orig_CustomPipeRenderCB(repEntry, object, type, flags);
 
-    *CCustomCarEnvMapPipeline_m_pSpecTex = g_pSavedSpecTex ? g_pSavedSpecTex : prevTex;
-
+    *CCustomCarEnvMapPipeline_m_pSpecTex = prevTex;
     return result;
 }
 
@@ -249,6 +251,8 @@ static void RemoveHook(std::uintptr_t targetAddr, void* trampoline, const std::u
 
 struct loader {
     loader() {
+        PatchCarEnvMapPools();
+
         Orig_CGame_Process = reinterpret_cast<CGame_Process_t>(
             InstallHook(0x53BEE0, &Hook_CGame_Process, g_origGameProcessBytes, 6)
         );
@@ -260,5 +264,13 @@ struct loader {
     ~loader() {
         RemoveHook(0x53BEE0, reinterpret_cast<void*>(Orig_CGame_Process), g_origGameProcessBytes, 6);
         RemoveHook(0x5D9900, reinterpret_cast<void*>(Orig_CustomPipeRenderCB), g_origPipeBytes, 6);
-    }
+
+        if (g_pFallbackSpecTex) {
+if (*CCustomCarEnvMapPipeline_m_pSpecTex == g_pFallbackSpecTex) {
+*CCustomCarEnvMapPipeline_m_pSpecTex = nullptr;
+}
+RwTextureDestroy(g_pFallbackSpecTex);
+g_pFallbackSpecTex = nullptr;
+}
+}
 } g_loader;
