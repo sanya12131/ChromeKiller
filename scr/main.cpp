@@ -10,101 +10,74 @@ struct address_t {
 	template<typename T> operator T *() const { return reinterpret_cast<T *>( value ); }
 };
 
-// Оригинальные адреса ChromeKiller (отключение env-отражений)
-static constexpr address_t addresses[] = {
-	// Main vehicles
-	0x00733275,
-	0x00733FB6,
-	// Trains
-	0x00733365,
-	0x00734276,
-	// Boats
-	0x0073357E,
-	0x007344D1,
-	// Big vehicles
-	0x00733453,
-	0x007343A6
+// Оригинальный ChromeKiller (отключение env1 на дистанции)
+static constexpr address_t env_addresses[] = {
+	0x00733275, 0x00733FB6, // Main vehicles
+	0x00733365, 0x00734276, // Trains
+	0x0073357E, 0x007344D1, // Boats
+	0x00733453, 0x007343A6  // Big vehicles
 };
 
 static constexpr std::uint8_t patch_code = 0xEB;
 static constexpr std::uint8_t orig_code  = 0x7A;
 
-// D3D9SetRenderMaterialProperties (0x005DA790):
-// Зануляем аргумент specularLighting ([esp+0x10]), чтобы блики отключались на любом качестве эффектов
-static constexpr address_t spec_func_addr = 0x005DA790;
-static std::uint8_t orig_spec_prolog[13]{};
+// Перехват вызова CustomPipeMaterialSetup (0x005DA560) в CCustomCarEnvMapPipeline::CustomPipeInstanceCB (0x005DA610)
+// В оригинале по адресу 0x005DA63F стоит: call 0x005DA560 (E8 1C FF FF FF)
+static constexpr address_t setup_call_addr = 0x005DA63F;
+static std::uint8_t orig_call_bytes[5]{};
 
-static constexpr std::uint8_t patch_spec_prolog[] = {
-	0xC7, 0x44, 0x24, 0x10, 0x00, 0x00, 0x00, 0x00, // mov dword ptr [esp+0x10], 0.0f
-	0xE9, 0x00, 0x00, 0x00, 0x00                    // jmp back (заполняется динамически)
-};
-
-// Трамплин для выполнения затёртых инструкций пролога 0x005DA790
-alignas( 16 ) static std::uint8_t spec_trampoline[32]{};
+// Трамплин: вызывает оригинальный CustomPipeMaterialSetup, затем снимает бит 0x4 (vehiclespecdot64) с material + 0x10
+alignas( 16 ) static std::uint8_t setup_trampoline[32]{};
 
 struct loader {
 	loader() {
-		// 1. Оригинальный ChromeKiller
-		for ( auto address : addresses ) {
+		for ( auto address : env_addresses ) {
 			write( address, patch_code );
 		}
-
-		// 2. Отключение бликов (specular) на любом уровне Visual FX Quality
-		install_specular_patch();
+		install_spec_flag_patch();
 	}
 
 	~loader() {
-		for ( auto address : addresses ) {
+		for ( auto address : env_addresses ) {
 			write( address, orig_code );
 		}
-		write_bytes( spec_func_addr, orig_spec_prolog, sizeof( orig_spec_prolog ) );
+		write_bytes( setup_call_addr, orig_call_bytes, sizeof( orig_call_bytes ) );
 	}
 
-	static void install_specular_patch() {
-		// В прологе 0x005DA790 первые 13 байт — целые инструкции:
-		// 53                push ebx
-		// 55                push ebp
-		// 8B 6C 24 0C       mov ebp, [esp+0x0C]
-		// 56                push esi
-		// 8B 74 24 18       mov esi, [esp+0x18]
-		// 57                push edi
-		// 85 ED             test ebp, ebp
-		constexpr std::size_t hook_size = 13;
+	static void install_spec_flag_patch() {
+		read_bytes( setup_call_addr, orig_call_bytes, sizeof( orig_call_bytes ) );
 
-		read_bytes( spec_func_addr, orig_spec_prolog, hook_size );
+		// Машинный код трамплина (cdecl: [esp+4] = RpMaterial*):
+		// 8B 44 24 04          mov eax, [esp+4]
+		// 50                   push eax
+		// B8 60 A5 5D 00       mov eax, 0x005DA560
+		// FF D0                call eax
+		// 83 C4 04             add esp, 4
+		// 8B 4C 24 04          mov ecx, [esp+4]
+		// 83 61 10 FB          and dword ptr [ecx+0x10], ~0x4  (сбрасываем флаг vehiclespecdot64)
+		// C3                   ret
+		static constexpr std::uint8_t tramp_code[] = {
+			0x8B, 0x44, 0x24, 0x04,
+			0x50,
+			0xB8, 0x60, 0xA5, 0x5D, 0x00,
+			0xFF, 0xD0,
+			0x83, 0xC4, 0x04,
+			0x8B, 0x4C, 0x24, 0x04,
+			0x83, 0x61, 0x10, 0xFB,
+			0xC3
+		};
 
-		// Собираем трамплин: обнуляем [esp+0x10], выполняем оригинальные 13 байт и прыгаем на 0x005DA790 + 13
-		std::uint8_t tramp[32]{};
-		std::size_t offset = 0;
+		std::memcpy( setup_trampoline, tramp_code, sizeof( tramp_code ) );
+		set_protect( reinterpret_cast<std::uintptr_t>( setup_trampoline ), sizeof( setup_trampoline ), PAGE_EXECUTE_READWRITE );
 
-		// mov dword ptr [esp+0x10], 0
-		const std::uint8_t zero_spec[] = { 0xC7, 0x44, 0x24, 0x10, 0x00, 0x00, 0x00, 0x00 };
-		std::memcpy( tramp + offset, zero_spec, sizeof( zero_spec ) );
-		offset += sizeof( zero_spec );
-
-		// Оригинальные 13 байт (в них нет относительных переходов)
-		std::memcpy( tramp + offset, orig_spec_prolog, hook_size );
-		offset += hook_size;
-
-		// jmp 0x005DA790 + hook_size
-		tramp[offset] = 0xE9;
-		std::uintptr_t return_addr = spec_func_addr.value + hook_size;
-		std::uintptr_t tramp_jmp_src = reinterpret_cast<std::uintptr_t>( spec_trampoline ) + offset + 5;
-		std::int32_t rel_return = static_cast<std::int32_t>( return_addr - tramp_jmp_src );
-		std::memcpy( tramp + offset + 1, &rel_return, sizeof( rel_return ) );
-
-		write_bytes( reinterpret_cast<std::uintptr_t>( spec_trampoline ), tramp, sizeof( tramp ) );
-
-		// Ставим jmp на трамплин в начало 0x005DA790 + NOP-ы
-		std::uint8_t hook_bytes[hook_size]{};
-		std::memset( hook_bytes, 0x90, hook_size );
-		hook_bytes[0] = 0xE9;
-		std::int32_t rel_to_tramp = static_cast<std::int32_t>(
-			reinterpret_cast<std::uintptr_t>( spec_trampoline ) - ( spec_func_addr.value + 5 )
+		std::uint8_t new_call[5]{};
+		new_call[0] = 0xE8; // call rel32
+		std::int32_t rel = static_cast<std::int32_t>(
+			reinterpret_cast<std::uintptr_t>( setup_trampoline ) - ( setup_call_addr.value + 5 )
 		);
-		std::memcpy( hook_bytes + 1, &rel_to_tramp, sizeof( rel_to_tramp ) );
+		std::memcpy( new_call + 1, &rel, sizeof( rel ) );
 
-		write_bytes( spec_func_addr, hook_bytes, hook_size );
+		write_bytes( setup_call_addr, new_call, sizeof( new_call ) );
 	}
 
 	template<typename T> static void write( address_t address, T value ) {
